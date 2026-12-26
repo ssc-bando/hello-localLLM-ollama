@@ -1,0 +1,25 @@
+# Part B: ファインチューニング済み GGUF モデルを Ollama に登録するテンプレート
+# 1. `finetune/03_merge_adapter.py` でマージ済みモデルを作成
+# 2. llama.cpp 等で GGUF (例: my-finetuned-q4_k_m.gguf) に変換して `finetune/output/` に配置
+# 3. `ollama create my-finetuned -f finetune/Modelfile.finetuned` で登録
+
+FROM ./output/my-finetuned-q4_k_m.gguf
+
+PARAMETER temperature 0.3
+PARAMETER num_ctx 4096
+PARAMETER stop "<|im_start|>"
+PARAMETER stop "<|im_end|>"
+
+TEMPLATE """{{- if .System }}<|im_start|>system
+{{ .System }}<|im_end|>
+{{ end }}{{- range .Messages }}<|im_start|>{{ .Role }}
+{{ .Content }}<|im_end|>
+{{ end }}<|im_start|>assistant
+"""
+
+SYSTEM """あなたは株式会社ミライテックの社内ITヘルプデスクAIです。社内規定と手順に基づいて簡潔に回答してください。"""
+
+# 【補足】GGUF 変換を行わず LoRA アダプター (.safetensors / GGUF adapter) を直接読み込む場合は、
+# Ollama の `ADAPTER` ディレクティブを使う方法もあります:
+#   FROM qwen2.5:3b
+#   ADAPTER ./output/lora_adapter
