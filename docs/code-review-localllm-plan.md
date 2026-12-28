@@ -1,96 +1,102 @@
 # Local LLM（Ollama）コードレビュー導入 作業計画書
 
-本ドキュメントは、社内のソースコードを外部クラウド API に送信せず、**Local LLM（Ollama）＋ 過去の Review Board レビュー結果（約 100 件）** を活用して、実用的な自動コードレビュー基盤を構築するための作業計画書です。
+本ドキュメントは、社内のソースコードを外部クラウド API に送信せず、**Local LLM（Ollama）＋ 過去の GitLab Merge Request レビュー結果** を活用して、実用的な自動コードレビュー基盤を構築するための作業計画書です。
 
 ---
 
 ## 1. 概要・目的・基本方針
 
 ### 1.1 目的
-- 機密ソースコードを外部へ送信しないセキュアな環境で、人間のレビュー前にバグ・セキュリティリスク・規約違反を自動検出する。
-- 過去の Review Board に蓄積されたチーム固有のレビュー知見を再利用し、レビュー品質の底上げと属人化解消を図る。
+- 機密ソースコードを外部へ送信しないセキュアな環境で、人間のレビュー前にバグ・メモリ/リソースリーク・セキュリティリスク・規約違反を自動検出する。
+- 過去の GitLab Merge Request に蓄積されたチーム固有のレビュー知見を再利用し、レビュー品質の底上げと属人化解消を図る。
 
 ### 1.2 基本方針
 1. **品質最優先（Quality First）**:
    ワークフロー（Git フックや CI）への組み込みよりも、まず **「見逃しが少なく、誤指摘（ノイズ）が少ないレビュー品質」** の確立を優先する。
 2. **定量評価に基づく段階的改善**:
    最初から複雑な構成にせず、評価ベンチマークを用いて「ベースライン → 改善施策」の効果を数値で比較しながら進める。
-3. **過去レビュー 100 件の活用戦略（RAG ＋ 評価セット）**:
-   約 100 件というデータ規模は、いきなり QLoRA ファインチューニング（重みの学習）を行うと過学習しやすくメンテナンスコストも高いため、初期フェーズでは以下のように分割して活用する。
-   - **評価ベンチマーク用（約 20 件 ＋ 正常差分 5 件）**: 精度測定・回帰テスト専用（検索対象には混ぜない）
-   - **RAG ナレッジ用（約 80 件）**: レビュー時に類似事例として検索・参照させる知識ベース
-   - ※ QLoRA ファインチューニングは、運用を通じて **500 件以上** の高品質ペアが蓄積され、プロンプト＋RAG で頭打ちになった場合の将来フェーズ（Phase 3 以降）で検討する。
+3. **過去レビューの活用戦略（RAG ＋ 評価セット）**:
+   調査の結果、各サーバーの過去レビュー蓄積状況は以下の通りであったため、**GitLab（`http://mugy:8181/`）** を Phase 0 の主要データ源として採用する。
+   - **GitLab (`http://mugy:8181/`)【採用】**: 68 プロジェクト / 319 MR / C・C++・Python のインライン `DiffNote` 1,343 件（うち `resolved` 1,210 件）。
+   - Review Board (`http://mugy:8040/`)【不採用】: 67 RR / Diff コメント 14 件（うち `.c` 4 件、C++/Python 0 件、2020 年中心）のためデータ源としては不足。
+   - GitBucket (`http://mugy:9000/`)【連携先として採用】: 34 リポジトリ / PR 13 件 / コメント 11 件（インライン 0 件）。過去データ源ではなく、**Phase 3 等の主な PR 連携ターゲット**として扱う。
+   - **対象言語**: **C / C++**（`.c`, `.cpp`, `.h`, `.hpp` 等）および **Python**（`.py`）。
+   - **対象プロジェクト範囲**: 業務プロジェクト中心（`smj/*`, `y-shimaoka/*` 等）とし、学習・研修用リポジトリ（`s-bando/nakanosanlearning`, `develop_new_employee_training/*`）は除外する。
+   - **データ分割（MR 単位で完全分離）**:
+     - **RAG ナレッジ用（約 80%）**: `reviewer/data/gitlab_knowledge_raw.jsonl`
+     - **評価ベンチマーク用（約 20%、上限 40 件＋正常マージ差分 15 件）**: `reviewer/data/eval_cases.jsonl`
+   - ※ QLoRA ファインチューニングは、別途 GPU 環境の確保と十分な高品質ペア蓄積後、プロンプト＋RAG で頭打ちになった場合の将来フェーズで検討する。
 
 ---
 
-## 2. 前提環境・推奨モデル
+## 2. 前提環境・採用モデル（実測結果反映）
 
 ### 2.1 ハードウェア・ソフトウェア要件
-- **GPU**: NVIDIA GPU 搭載マシン（ローカル開発機または社内 GPU サーバー）
-- **推論基盤**: Ollama（ローカルまたは社内サーバー上で稼働）
-- **実行環境**: Python 3.11 以上（`ollama`, `pydantic`, `requests` 等）
-- **連携対象**: Review Board（REST API へアクセス可能な API トークン）
+- **推論サーバ（検証・暫定稼働先）**: `192.168.128.46`
+  - OS: Ubuntu 24.04.2 LTS (`x86_64`)
+  - CPU: Intel Core i9-14900（24 コア / 32 スレッド、AVX2 / AVX-VNNI 対応、CPU 推論）
+  - メモリ: 30 GiB RAM（空き約 29 GiB）
+  - ストレージ: NVMe 空き約 54 GB（モデルサイズに注意）
+  - 注意点: `python3.12-venv`（`ensurepip`）が未導入のため、常設 `venv` 構築時は `sudo apt install python3.12-venv`（または `pip3 --target`）を利用する。
+- **推論基盤**: Ollama（ローカルまたは `192.168.128.46` 上で稼働）
+- **実行環境**: Python 3.11 以上（`ollama`, `pydantic` 等。抽出処理は標準ライブラリのみで動作）
+- **データ源 / 連携先**:
+  - 過去レビュー抽出元: GitLab REST API（`http://mugy:8181/api/v4`、環境変数 `GITLAB_TOKEN` で認証）
+  - ワークフロー連携先: 手元 CLI（`git diff`）＋ GitBucket（`http://mugy:9000/api/v3`、環境変数 `GITBUCKET_TOKEN` で認証。※ GitBucket API は `pulls?state=all` が 0 件を返すため `state=open` / `state=closed` を個別指定する）
 
-### 2.2 推奨モデル（VRAM 別目安）
+### 2.2 推奨モデルと事前ベンチマーク結果
 
-| 用途 | GPU VRAM 目安 | 推奨モデル | 備考 |
+`192.168.128.46` 上で C++ / Python 差分を用いた事前計測を実施した結果、**`qwen2.5-coder:7b`** を第一候補として採用する。
+
+| 用途 | 候補モデル | 実測結果（`192.168.128.46` CPU 推論） | 採用判定 |
 |---|---|---|---|
-| **コードレビュー本体** | 8 GB | `qwen2.5-coder:7b` | 7B クラスではコード理解・日本語指摘のバランスが良好 |
-| **コードレビュー本体** | 12〜16 GB+ | `qwen2.5-coder:14b` | より複雑なロジック・設計指摘に強い（推奨） |
-| **埋め込み（RAG 検索用）** | 軽量（CPU/GPU 両可） | `nomic-embed-text` または `bge-m3` | 日本語コメントとの検索精度を重視する場合は `bge-m3` を優先検討 |
+| **コードレビュー本体** | **`qwen2.5-coder:7b`** | サイズ `4.7 GB` / ロード時 RAM `5.5 GB` / 生成速度 **`13.4〜15.5 tok/s`** / `cpp_clean` 誤検知 0 件 (2.48s) | **採用** |
+| **コードレビュー本体（比較）** | `qwen2.5-coder:14b` | サイズ `9.0 GB` / ロード時 RAM `10 GB` / 生成速度 `6.7〜6.8 tok/s` / `cpp_clean` 過剰指摘 1 件 (68.07s) | 見送り（7B 優先） |
+| **埋め込み（RAG 検索用）** | `nomic-embed-text` または `bge-m3` | `nomic-embed-text` (`274 MB`) 動作確認済み。日本語検索精度重視時は `bge-m3` を比較検討 | **`nomic-embed-text` 基準** |
+
+#### ベンチマークから得られた設計上の必須対策（Phase 1〜2 へ反映）
+1. **構造化出力のタイムアウト防止**: `format=JSON Schema` 指定時に複数バグを含むファイル（`python_bugs`）で 300 秒タイムアウトが発生したため、`options={"num_predict": 1024}` 等の出力上限設定と観点別分割を行う。
+2. **観点別プロンプトの必要性**: 1 パスの汎用レビューでは `i <= count` の境界外アクセスは検出できた一方、早期リターン時のリソースリークや `delete` / `delete[]` 不一致を取りこぼしたため、Phase 2 で観点別マルチレビューを導入する。
+3. **`confidence` のキャリブレーション**: `1〜5` の数値指定では真のバグでも `1` になりやすいため、プロンプト例示や段階ラベルの見直しを行う。
 
 ---
 
 ## 3. フェーズ別作業計画（Phase 0 〜 Phase 3）
 
 ```text
-[Phase 0] データ抽出・評価基盤構築 (Review Board 100件 -> 80 RAG / 20+5 Eval)
+[Phase 0] GitLab 過去レビュー抽出・クレンジング・MR単位分割 (mugy:8181 -> 80% RAG / 20% Eval)
     ↓
-[Phase 1] ベースライン CLI レビュアー構築 & 初期精度測定
+[Phase 1] ベースライン CLI レビュアー構築 & 初期精度測定 (qwen2.5-coder:7b)
     ↓
-[Phase 2] レビュー品質向上（構造化カードRAG・観点分割・ノイズ削減・Linter分業）
+[Phase 2] レビュー品質向上（構造化カードRAG・観点別分割・ノイズ削減・Linter分業）
     ↓
-[Phase 3] ワークフロー組み込み（手元CLI -> Gitフック -> CI/Review Board連携）
+[Phase 3] ワークフロー組み込み（手元CLI -> GitBucket PR連携 -> Gitフック/CI）
 ```
 
 ---
 
-### Phase 0: データ抽出・クレンジング・評価基盤構築
+### Phase 0: GitLab データ抽出・クレンジング・評価基盤構築
 
-**目的**: Review Board の過去履歴から「ノイズのない教師・参照データ」を作り、精度を測る物差しを用意する。
+**目的**: GitLab（`http://mugy:8181/`）の過去 MR 議論から「ノイズのない教師・参照データ」を作り、精度を測る物差しを用意する。
 
 #### 作業タスク
-- [ ] **Review Board API 連携確認**
-  - 読み取り専用の API トークンを発行し、`/api/review-requests/` への疎通を確認する。
-- [ ] **過去レビュー抽出スクリプトの作成**
-  - 対象リポジトリの完了済みレビュー（`status=submitted` 等）から以下をペアで取得する：
-    - `diffs` / `filediffs`（変更ファイル名、対象差分ハンク＋前後コンテキスト）
-    - `diff-comments`（コメント本文、`first_line`, `num_lines`, `issue_opened`, `issue_status`）
-- [ ] **クレンジング（ノイズ除外）**
-  - `issue_opened == True` かつ `issue_status == "resolved"` のコメントを優先抽出する。
-  - 「LGTM」「確認しました」「口頭で相談済み」などコードから判断不能なコメントを除外する。
-  - 秘密情報（トークン・個人情報等）が含まれる場合はマスキングする。
-- [ ] **データセット分割・保存**
-  - **RAG 用（約 80 件）**: `reviewer/data/rb_knowledge_raw.jsonl`
-  - **評価用（約 20 件）**: `reviewer/data/eval_cases.jsonl`
-  - **正常差分（約 5 件）**: 指摘 0 件で `Ship It!` された差分を `eval_cases.jsonl` に負例（期待指摘数 0）として追加する（誤検知率の測定に必須）。
-
-#### 抽出データの標準 JSONL スキーマ例
-```json
-{
-  "id": "rb-1042-comment-3",
-  "review_request_id": 1042,
-  "file_path": "app/services/db_client.py",
-  "language": "python",
-  "diff_hunk": "@@ -42,6 +42,10 @@ ...",
-  "comment": "例外発生時にコネクションがクローズされないため with 文を使用してください。",
-  "issue_status": "resolved",
-  "expected_issues": 1
-}
-```
+- [x] **GitLab API 連携確認**
+  - 読み取り専用の `read_api` トークンで `/api/v4/projects`・`/merge_requests`・`/discussions`・`/versions` への疎通を確認済み。
+- [x] **過去レビュー抽出スクリプトの作成（`reviewer/extract_gitlab.py`）**
+  - 学習・研修用プロジェクト（`s-bando/nakanosanlearning`, `develop_new_employee_training/*`）を除外。
+  - `/discussions` API から **スレッド先頭の `DiffNote` のみ** を取得（「修正しました」等の返信ノイズを除外）し、原則 `resolved == True` のみを抽出。
+  - 修正前の正確な差分を取得するため、`/versions` の `head_commit_sha == position.head_sha` を優先照合し（フォールバック: `repository/compare` → MR 最新 `diffs`）、対象行を含むハンクを抽出する。
+- [x] **クレンジング・秘匿情報マスキング**
+  - 短文（15 文字未満）や「LGTM」「確認しました」等の定型挨拶を除外。
+  - トークン・秘密鍵・パスワード記述パターンを正規表現で自動マスキング。
+- [x] **データセット分割・二重保管**
+  - 同一 MR が RAG と Eval の両方に混入しないよう **MR 単位で層化分割**（C / C++ / Python のバランスを考慮）。
+  - **RAG 用（約 80%）**: `reviewer/data/gitlab_knowledge_raw.jsonl`
+  - **評価用（約 20%、上限 40 件 ＋ 指摘 0 件のマージ済み正常差分 15 件）**: `reviewer/data/eval_cases.jsonl`
+  - **保管先**: 手元 PC（`reviewer/data/`、`.gitignore` 対象）および `192.168.128.46`（`/home/spacesolver/work/bando/reviewer_data/`）の両方に保管。
 
 #### 完了条件（DoD）
-- `rb_knowledge_raw.jsonl`（約 80 件）と `eval_cases.jsonl`（約 25 件：指摘あり 20 ＋ 正常差分 5）が作成され、JSONL としてパースできること。
+- `gitlab_knowledge_raw.jsonl` と `eval_cases.jsonl` が生成され、JSONL としてパースでき、RAG / Eval 間で MR の重複がないこと。
 
 ---
 
@@ -101,23 +107,12 @@
 #### 作業タスク
 - [ ] **最小 CLI レビュアーの作成（`reviewer/review_cli.py`）**
   - `git diff -U10`（前後 10 行のコンテキスト付き）を取得し、**ファイル単位**に分割して処理する。
-  - `package-lock.json`、ビルド成果物、バイナリ等の自動生成ファイルを除外する。
-  - Ollama の `options={"num_ctx": 8192, "temperature": 0.1}` 程度で推論を実行する。
+  - 自動生成ファイル・バイナリ等を除外し、対象言語（C / C++ / Python）に絞る。
+  - Ollama（`qwen2.5-coder:7b`）で `options={"num_ctx": 8192, "num_predict": 1024, "temperature": 0.1}` 程度で推論を実行する。
 - [ ] **Pydantic による構造化出力スキーマの定義**
-  - 以下のフィールドを必須化し、自由記述による曖昧さを防ぐ：
-    - `severity`: `"critical" | "high" | "medium" | "low"`
-    - `category`: `"bug" | "security" | "performance" | "maintainability" | "convention"`
-    - `file`: 対象ファイルパス
-    - `line_hint`: 該当行または関数名
-    - `code_quote`: 差分からそのまま引用した該当コード断片（ハルシネーション抑止）
-    - `reason`: 問題となる理由
-    - `suggestion`: 具体的な修正案
-    - `confidence`: `1〜5` の確信度
+  - `severity`, `category`, `file`, `line_hint`, `code_quote`, `reason`, `suggestion`, `confidence` を必須化。
 - [ ] **初期評価の実行（`reviewer/evaluate.py`）**
-  - `eval_cases.jsonl` の約 25 件に対してベースラインを実行し、以下を記録する：
-    1. **再現率（Recall）**: 人間が過去に指摘した 20 件のうち、意味的に同等な指摘を何件拾えたか
-    2. **誤検知率（False Positive Rate）**: 正常差分 5 件や無関係な箇所に対して、的外れな指摘を何件出したか
-    3. **実用度評価**: 開発者が「そのまま修正に役立つ」と感じた割合
+  - `eval_cases.jsonl` に対してベースラインを実行し、再現率（Recall）・誤検知率（False Positive Rate）・`code_quote` 実在率を記録する。
 
 #### 完了条件（DoD）
 - `git diff` を入力として構造化 JSON／見やすい Markdown レポートを出力でき、Phase 1 のベースライン評価レポートが残っていること。
@@ -129,38 +124,25 @@
 **目的**: Phase 1 のベースラインに対し、プロンプト設計・RAG・ノイズ削減・静的解析の分業によって実用レベルの精度へ引き上げる。
 
 #### 作業タスク
-- [ ] **過去指摘 80 件の「構造化レビューカード」化（RAG 前処理）**
-  - 生の diff とコメントをそのまま埋め込むと変数名等に引きずられるため、Local LLM を使って事前変換し、`reviewer/data/review_cards.json` として保存する：
-    ```json
-    {
-      "id": "rb-1042-comment-3",
-      "category": "bug",
-      "pattern_summary": "DB接続やファイルオープン後に close / with 文が抜けているパターン",
-      "check_rule": "リソースを扱う処理では例外発生時にも必ず解放される構文を使うこと",
-      "diff_snippet": "...",
-      "original_comment": "..."
-    }
-    ```
-  - `pattern_summary` ＋ `check_rule` ＋ `diff_snippet` を埋め込みモデル（`nomic-embed-text` または `bge-m3`）でベクトル化し、インデックスを作成する。
+- [ ] **過去指摘の「構造化レビューカード」化（RAG 前処理）**
+  - `gitlab_knowledge_raw.jsonl` を Local LLM で事前要約し、`reviewer/data/review_cards.json` として保存・ベクトル化（`nomic-embed-text` / `bge-m3`）。
 - [ ] **観点別マルチレビューの実装**
-  - 1 回のプロンプトで全観点を頼まず、以下の専用プロンプトに分割して呼び出し、結果をマージ・重複排除する：
-    1. **バグ・エッジケース観点**（Null/None、境界値、例外処理、リソースリーク）
-    2. **セキュリティ観点**（認証認可漏れ、機密情報ハードコード、インジェクション）
-    3. **設計・保守性観点**（責務過多、命名、重複コード、既存仕様との整合）
+  - 1 回のプロンプトに詰め込まず、タイムアウト防止と検出率向上のため専用プロンプトに分割して呼び出し、結果をマージ・重複排除する：
+    1. **バグ・リソース/メモリ管理観点**（C/C++ のポインタ・配列境界・`new`/`delete[]`・ファイル/メモリリーク、Python の例外時リソース解放・ミュータブル引数）
+    2. **セキュリティ観点**（バッファオーバーフロー、SQL/コマンドインジェクション、機密情報ハードコード）
+    3. **設計・保守性観点**（責務過多、エラーハンドリング漏れ、既存仕様との整合）
 - [ ] **RAG による類似過去事例の注入**
-  - レビュー対象のファイル差分ごとにコサイン類似度で上位 3〜5 件の「レビューカード」を検索し、「特に注意すべき過去の指摘パターン」としてプロンプトに組み込む。
+  - 言語・差分内容に応じて類似度の高い上位 3〜5 件の「レビューカード」を検索し、プロンプトへ注入する。
 - [ ] **ノイズ（誤検知）削減フィルタの導入**
   - `code_quote` が実際の diff 内に存在しない指摘を自動除外する（ハルシネーション対策）。
-  - `confidence <= 2` の低確信度指摘をデフォルト非表示にする。
-  - 必要に応じて 2 パス目（Self-Critique：「この指摘は差分だけから確実に言えるか？」を再検証させる）を追加する。
+  - 低確信度の指摘をフィルタし、必要に応じて Self-Critique パスを検討する。
 - [ ] **静的解析 / Linter との役割分担**
-  - フォーマット、未使用インポート、単純な型・構文エラーは既存ツール（Ruff / ESLint / Semgrep 等）に任せ、LLM のシステムプロンプトには「Linter で検出可能なスタイル指摘は行わない」と明記する。
-- [ ] **効果測定・モデル比較**
+  - C/C++（`clang-tidy` / `cppcheck` 等）や Python（`ruff` / `flake8` 等）で検出可能なスタイル・単純構文エラーは Linter に任せ、LLM はロジック・リーク・仕様不整合に集中させる。
+- [ ] **効果測定**
   - `eval_cases.jsonl` で再評価し、Phase 1 ベースラインと比較する。
-  - 可能であれば `qwen2.5-coder:7b` と `14b` の精度・速度を比較し、採用モデルを決定する。
 
 #### 完了条件（DoD）
-- Phase 1 と比較して、Recall の向上および誤検知（特に正常差分 5 件への誤指摘）の減少が数値で確認できること。
+- Phase 1 と比較して、Recall の向上および正常差分への誤検知減少が数値で確認できること。
 
 ---
 
@@ -170,43 +152,41 @@
 
 #### 作業タスク
 - [ ] **Step 3-1: 手元 CLI の常用化**
-  - 開発者が PR / Review Request 作成前に `python reviewer/review_cli.py` を実行してセルフレビューする運用を開始する。
-- [ ] **Step 3-2: Git フック（`pre-push`）への試験導入**
-  - `severity` が `critical` または `high` の場合のみ警告を表示する軽量ゲートとして導入する（開発速度を落とさないため、`medium/low` ではブロックしない）。
-- [ ] **Step 3-3: Review Board / CI への自動一次レビュー連携**
-  - 社内 GPU サーバー上の Ollama に接続し、Review Board の新規レビューリクエスト作成時に自動で下書きコメント（またはレビュー結果）を投稿する仕組みを構築する。
+  - 開発者が PR 作成前に `python -m reviewer.review_cli` を実行してセルフレビューする運用を開始する。
+- [ ] **Step 3-2: GitBucket PR 連携（`reviewer/gitbucket_client.py`）**
+  - `http://mugy:9000/api/v3` から対象 PR の差分を取得し、レビュー結果を PR コメントとして自動投稿（または下書き表示）する仕組みを構築する。
+- [ ] **Step 3-3: Git フック（`pre-push`）への試験導入**
+  - `severity` が `critical` または `high` の場合のみ警告を表示する軽量ゲートとして導入する。
 - [ ] **Step 3-4: 継続的改善ループの確立**
-  - 実運用で出た「有益な人間レビュー」を月次でレビューカード（RAG）へ追加する。
-  - 「LLM が見落としたバグ」や「的外れだった指摘」を `eval_cases.jsonl` に追加し、モデル更新やプロンプト変更時の回帰テストに使う。
-- [ ] **（将来拡張）QLoRA ファインチューニングの検討基準**
-  - レビュー履歴が 500 件以上蓄積され、かつ「出力スタイルや特定ドメインの判断基準がプロンプト＋RAG だけでは安定しない」と明確に判断された場合に、`finetune/` の仕組みを応用して専用モデルを作成する。
+  - 実運用で出た「有益な人間レビュー」を月次でレビューカード（RAG）へ追加し、見落としや誤検知を `eval_cases.jsonl` に追加して回帰テストに使う。
 
 #### 完了条件（DoD）
-- 対象チームで手元 CLI または自動一次レビューが継続稼働し、月次で評価・ナレッジ更新を回せる状態になっていること。
+- 手元 CLI および GitBucket PR 連携が稼働し、月次で評価・ナレッジ更新を回せる状態になっていること。
 
 ---
 
-## 4. 推奨ディレクトリ構成
-
-実装時は既存リポジトリ配下に `reviewer/` を新設して進めることを推奨します。
+## 4. ディレクトリ構成
 
 ```text
-hello-ollama/
+hello-localLLM-ollama/
 ├── src/                        # 既存の学習用サンプル (Step 1〜6)
 ├── finetune/                   # 既存の QLoRA ハンズオン
 ├── docs/
 │   └── code-review-localllm-plan.md   # 本作業計画書
-└── reviewer/                   # 【新規作成】コードレビュー基盤
-    ├── README.md               # レビュアーの使い方・評価手順
-    ├── config.py               # Ollama / Review Board API 設定
-    ├── extract_reviewboard.py  # Phase 0: Review Board API 抽出・クレンジング
-    ├── build_cards.py          # Phase 2: 構造化レビューカード & 埋め込み生成
-    ├── review_cli.py           # Phase 1〜2: ローカル CLI レビュアー本体
-    ├── evaluate.py             # Phase 1〜2: eval_cases.jsonl に対する精度評価
-    └── data/                   # ※ 機密データを含むため .gitignore 対象にすること
-        ├── rb_knowledge_raw.jsonl
-        ├── review_cards.json
-        └── eval_cases.jsonl
+└── reviewer/                   # コードレビュー基盤
+    ├── __init__.py
+    ├── README.md               # レビュアーの使い方・抽出・評価手順
+    ├── config.py               # Ollama / GitLab / GitBucket 設定
+    ├── extract_gitlab.py       # Phase 0: GitLab API 抽出・クレンジング・分割
+    ├── build_cards.py          # Phase 2: 構造化レビューカード & 埋め込み生成（予定）
+    ├── review_cli.py           # Phase 1〜2: ローカル CLI レビュアー本体（予定）
+    ├── gitbucket_client.py     # Phase 3: GitBucket PR 連携（予定）
+    ├── evaluate.py             # Phase 1〜2: eval_cases.jsonl に対する精度評価（予定）
+    └── data/                   # ※ .gitignore 対象（192.168.128.46 にも複製保管）
+        ├── gitlab_knowledge_raw.jsonl
+        ├── eval_cases.jsonl
+        ├── extract_summary.json
+        └── review_cards.json
 ```
 
 ---
@@ -215,19 +195,18 @@ hello-ollama/
 
 | リスク | 影響 | 対策 |
 |---|---|---|
-| **抽出データの機密漏洩** | Review Board の社内コード・コメントが Git に誤コミットされる | `reviewer/data/` および `reviewer/logs/` を作成直後に `.gitignore` へ必ず登録する |
-| **誤検知（ノイズ）による形骸化** | 的外れな指摘が多いと開発者がレビュー結果を読まなくなる | Phase 2 の `code_quote` 実在チェック・`confidence` 閾値・Linter 分業を徹底し、導入初期は `High` 以上に絞る |
-| **巨大差分・自動生成ファイル** | コンテキスト長超過による精度劣化・処理タイムアウト | ロックファイル・生成物・バイナリを除外し、1 ファイルあたりの行数上限（例: 500 行超は警告・分割）を設ける |
-| **Review Board API の制約** | 過去の特定バージョンや認証方式により API 形式が微妙に異なる場合がある | Phase 0 着手時に 1〜2 件のテスト取得でレスポンス構造を先に確認する |
+| **抽出データの機密漏洩** | GitLab の社内コード・コメントが Git に誤コミットされる | `reviewer/data/` および `reviewer/logs/` を `.gitignore` へ登録し、トークン類は環境変数のみで扱う |
+| **誤検知（ノイズ）による形骸化** | 的外れな指摘が多いと開発者がレビュー結果を読まなくなる | Phase 2 の `code_quote` 実在チェック・閾値フィルタ・Linter 分業を徹底する |
+| **構造化出力のタイムアウト** | 複数バグを含む差分で生成が長大化し CPU 推論がタイムアウトする | `num_predict` 上限設定と観点別分割プロンプトを適用する |
+| **巨大差分・自動生成ファイル** | コンテキスト長超過による精度劣化・処理タイムアウト | 自動生成物・バイナリを除外し、1 ファイルあたりの差分行数上限を設ける |
 
 ---
 
-## 6. 着工前チェックリスト（担当者向け確認事項）
+## 6. 着工前チェックリスト（確認済み事項）
 
-作業を開始する前に、以下の 5 点をチーム内で確認・決定してください。
-
-1. **対象プログラミング言語**: 主にレビュー対象とする言語は何か（例: Python, TypeScript, C#, Java 等）
-2. **既存 Linter / 静的解析ツール**: すでに CI 等で動かしているツールは何か（LLM と役割分担するため）
-3. **実行マシンの GPU VRAM**: 使用するローカル PC または社内サーバーの GPU VRAM 容量（7B / 14B 選定のため）
-4. **Review Board のバージョンと API トークン**: 読み取り専用トークンの取得可否と接続先 URL
-5. **抽出データの保管ルール**: `reviewer/data/` に保存する過去レビュー情報のアクセス権限・保管場所の社内ルール
+1. **対象プログラミング言語**: **C / C++** および **Python**（確認済み）
+2. **実行マシンのスペック**: **`192.168.128.46`**（Core i9-14900 / 30 GiB RAM / CPU 推論）、採用候補 **`qwen2.5-coder:7b`**（確認済み）
+3. **過去レビューのデータ源**: **GitLab (`http://mugy:8181/`)**、学習・研修用リポジトリ除外（確認済み）
+4. **主な連携先**: **手元 CLI (`git diff`) ＋ GitBucket (`http://mugy:9000/`)**（確認済み）
+5. **抽出データの保管ルール**: 手元 PC `reviewer/data/`（`.gitignore` 除外）＋ `192.168.128.46:/home/spacesolver/work/bando/reviewer_data/`（確認済み）
+6. **既存 Linter / 静的解析ツール**: 導入チームで使用中のツール（例: `clang-tidy`, `cppcheck`, `ruff` 等）は Phase 2 着手時に合わせて確認する
